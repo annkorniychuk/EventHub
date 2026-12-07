@@ -1,0 +1,9 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="../archive/archive.vcxproj" />
+  <Project Path="../client/client.vcxproj" />
+  <Project Path="broker/broker.vcxproj" />
+</Solution>
