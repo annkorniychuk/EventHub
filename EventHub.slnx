@@ -3,7 +3,6 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="../archive/archive.vcxproj" />
-  <Project Path="../client/client.vcxproj" />
-  <Project Path="broker/broker.vcxproj" />
+  <Project Path="broker/broker/broker.vcxproj" Id="8ae444f1-23ae-4771-9ec6-60f0b6ed0c34" />
+  <Project Path="client/client.vcxproj" Id="2b1eaab9-bdd5-432e-aee0-6b5830725e56" />
 </Solution>
