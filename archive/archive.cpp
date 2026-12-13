@@ -20,14 +20,33 @@ namespace {
     constexpr size_t MaxEvents = 20;
 
     atomic<bool> stopping{ false };
+    HANDLE stopEvent = nullptr;
 
     BOOL WINAPI onConsoleControl(DWORD event)
     {
         if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT) {
             stopping = true;
+            if (stopEvent != nullptr) {
+                SetEvent(stopEvent);
+            }
             return TRUE;
         }
         return FALSE;
+    }
+
+    bool waitOverlapped(HANDLE pipe, OVERLAPPED& ov, DWORD& bytes)
+    {
+        HANDLE handles[2] = { ov.hEvent, stopEvent };
+        const DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+
+        if (waitRes == WAIT_OBJECT_0) {
+            return GetOverlappedResult(pipe, &ov, &bytes, FALSE) != FALSE;
+        }
+
+        CancelIoEx(pipe, &ov);
+        DWORD ignored = 0;
+        GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+        return false;
     }
 
     string current_timestamp()
@@ -146,10 +165,16 @@ namespace {
 
         void run()
         {
+            HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (ioEvent == nullptr) {
+                cerr << "[Archive] CreateEventW failed: " << GetLastError() << '\n';
+                return;
+            }
+
             while (!stopping) {
                 const HANDLE pipe = CreateNamedPipeW(
                     ArchivePipe,
-                    PIPE_ACCESS_DUPLEX,
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                     1,
                     static_cast<DWORD>(MaxPipeMessage),
@@ -161,25 +186,40 @@ namespace {
                 if (pipe == INVALID_HANDLE_VALUE) {
                     cerr << "[Archive] CreateNamedPipeW failed: "
                         << GetLastError() << '\n';
-                    return;
+                    break;
                 }
 
-                const BOOL connected = ConnectNamedPipe(pipe, nullptr)
-                    ? TRUE
-                    : (GetLastError() == ERROR_PIPE_CONNECTED);
+                ResetEvent(ioEvent);
+                OVERLAPPED ov{};
+                ov.hEvent = ioEvent;
 
-                if (!connected) {
-                    cerr << "[Archive] ConnectNamedPipe failed: "
-                        << GetLastError() << '\n';
-                    CloseHandle(pipe);
-                    return;
+                bool connected = false;
+                if (ConnectNamedPipe(pipe, &ov)) {
+                    connected = true;
+                }
+                else {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_PIPE_CONNECTED) {
+                        connected = true;
+                    }
+                    else if (err == ERROR_IO_PENDING) {
+                        DWORD ignored = 0;
+                        connected = waitOverlapped(pipe, ov, ignored);
+                    }
+                    else {
+                        cerr << "[Archive] ConnectNamedPipe failed: " << err << '\n';
+                    }
                 }
 
-                serveClient(pipe);
+                if (connected && !stopping) {
+                    serveClient(pipe, ioEvent);
+                    DisconnectNamedPipe(pipe);
+                }
 
-                DisconnectNamedPipe(pipe);
                 CloseHandle(pipe);
             }
+
+            CloseHandle(ioEvent);
         }
 
     private:
@@ -188,19 +228,31 @@ namespace {
         mutex ioMutex_;
         set<string> savedIds_;
 
-        bool serveClient(HANDLE pipe)
+        bool serveClient(HANDLE pipe, HANDLE ioEvent)
         {
             while (!stopping) {
                 char request[MaxPipeMessage]{};
                 DWORD received = 0;
 
-                if (!ReadFile(pipe, request, sizeof(request), &received, nullptr)) {
-                    const DWORD err = GetLastError();
-                    if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED) {
-                        return true;
+                ResetEvent(ioEvent);
+                OVERLAPPED ov{};
+                ov.hEvent = ioEvent;
+
+                bool readOk = ReadFile(pipe, request, sizeof(request), &received, &ov) != FALSE;
+                if (!readOk) {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_IO_PENDING) {
+                        readOk = waitOverlapped(pipe, ov, received);
+                        err = readOk ? ERROR_SUCCESS : GetLastError();
                     }
-                    cerr << "[Archive] ReadFile failed: " << err << '\n';
-                    return false;
+
+                    if (!readOk) {
+                        if (stopping || err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED) {
+                            return true;
+                        }
+                        cerr << "[Archive] ReadFile failed: " << err << '\n';
+                        return false;
+                    }
                 }
 
                 if (received == 0 || received > MaxPipeMessage) {
@@ -212,15 +264,29 @@ namespace {
                 );
 
                 DWORD sent = 0;
-                if (!WriteFile(
+                ResetEvent(ioEvent);
+                OVERLAPPED writeOv{};
+                writeOv.hEvent = ioEvent;
+
+                bool writeOk = WriteFile(
                     pipe,
                     response.data(),
                     static_cast<DWORD>(response.size()),
                     &sent,
-                    nullptr
-                ) || sent != response.size()) {
-                    cerr << "[Archive] WriteFile failed: "
-                        << GetLastError() << '\n';
+                    &writeOv
+                ) != FALSE;
+
+                if (!writeOk) {
+                    if (GetLastError() == ERROR_IO_PENDING) {
+                        writeOk = waitOverlapped(pipe, writeOv, sent);
+                    }
+                }
+
+                if (!writeOk || sent != response.size()) {
+                    if (!stopping) {
+                        cerr << "[Archive] WriteFile failed: "
+                            << GetLastError() << '\n';
+                    }
                     return false;
                 }
             }
@@ -298,25 +364,34 @@ namespace {
 
 int main()
 {
+    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (stopEvent == nullptr) {
+        cerr << "[Archive] CreateEventW failed: " << GetLastError() << '\n';
+        return 1;
+    }
+
     if (!SetConsoleCtrlHandler(onConsoleControl, TRUE)) {
         cerr << "[Archive] SetConsoleCtrlHandler failed: "
             << GetLastError() << '\n';
+        CloseHandle(stopEvent);
         return 1;
     }
 
     ArchiveService service;
     if (!service.ready()) {
         SetConsoleCtrlHandler(onConsoleControl, FALSE);
+        CloseHandle(stopEvent);
         return 1;
     }
 
     cerr << "[Archive] PID " << GetCurrentProcessId()
-        << " | pipe " << "\\.\\pipe\\EventHubArchive"
+        << " | pipe \\\\.\\pipe\\EventHubArchive"
         << " | Ctrl+C to stop\n";
 
     service.run();
 
     service.shutdown();
     SetConsoleCtrlHandler(onConsoleControl, FALSE);
+    CloseHandle(stopEvent);
     return 0;
 }
